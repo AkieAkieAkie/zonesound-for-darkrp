@@ -1,0 +1,21 @@
+services:
+  zonemusic-resolver:
+    image: zonemusic-resolver:latest
+    build:
+      context: ./zonemusic-resolver
+      dockerfile: Dockerfile
+    container_name: zonemusic-resolver
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    env_file:
+      - ./zonemusic-resolver/.env
+    environment:
+      - HOME=/home/ubuntu
+    volumes:
+      - zonemusic-cache:/var/cache/zonemusic
+      - ./zonemusic-resolver/cookies:/etc/zonemusic
+      - /home/ubuntu/.config/chromium:/home/ubuntu/.config/chromium:ro
+
+volumes:
+  zonemusic-cache:
