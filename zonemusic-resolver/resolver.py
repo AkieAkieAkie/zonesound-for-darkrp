@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """ZoneMusic resolver: recherche yt-dlp, mastering mono et diffusion HTTP.
-   Inclut gestion automatique des cookies (validation, renouvellement navigateur, retry)."""
+   Cookies exportés manuellement, isolés par opération ; aucun profil navigateur."""
 
 import hmac
+import contextlib
+import shutil
 import json
 import os
 import re
@@ -15,6 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import yt_dlp
 
+from cookie_support import CookieError, cookie_snapshot, replace_cookies, safe_error
+
 
 PORT = int(os.environ.get("PORT", "8765"))
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
@@ -26,13 +30,10 @@ MAX_FILES = max(1, int(os.environ.get("MAX_FILES", "300")))
 CACHE_TTL = int(os.environ.get("CACHE_TTL", "604800"))
 INDEX_FILE = os.path.join(CACHE_DIR, "index.json")
 
-# --- Configuration cookies auto ---
-COOKIE_BROWSER = os.environ.get("COOKIE_BROWSER", "").lower()  # chrome, firefox, edge, brave, opera, chromium, safari
-COOKIE_BROWSER_PROFILE = os.environ.get("COOKIE_BROWSER_PROFILE", "")  # nom du profil (ex: "Default", "Profile 1")
-COOKIE_VALIDATION_INTERVAL = int(os.environ.get("COOKIE_VALIDATION_INTERVAL", "1800"))  # secondes (défaut 30 min)
-COOKIE_VALIDATION_URL = os.environ.get("COOKIE_VALIDATION_URL", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")  # vidéo test
-COOKIE_AUTO_REFRESH = os.environ.get("COOKIE_AUTO_REFRESH", "1") == "1"  # activer le renouvellement auto
-COOKIE_REFRESH_BEFORE_EXPIRY = int(os.environ.get("COOKIE_REFRESH_BEFORE_EXPIRY", "3600"))  # renouveler 1h avant expiration estimée
+# Un export manuel ne peut pas être renouvelé sans une nouvelle connexion YouTube.
+COOKIE_VALIDATION_INTERVAL = max(30, int(os.environ.get("COOKIE_VALIDATION_INTERVAL", "300")))
+COOKIE_VALIDATION_URL = os.environ.get("COOKIE_VALIDATION_URL", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+MAX_COOKIE_UPLOAD = 1024 * 1024
 
 if not RESOLVER_KEY or RESOLVER_KEY in ("change-moi", "changeme"):
     raise RuntimeError("RESOLVER_KEY doit etre defini dans l'environnement.")
@@ -40,7 +41,7 @@ if not PUBLIC_URL:
     raise RuntimeError("PUBLIC_URL doit etre defini avec une URL joignable par le serveur GMod.")
 
 os.makedirs(CACHE_DIR, exist_ok=True)
-os.makedirs(os.path.dirname(COOKIE_FILE), exist_ok=True)
+os.makedirs(os.path.dirname(os.path.abspath(COOKIE_FILE)), exist_ok=True)
 
 _state_lock = threading.Lock()
 _index_lock = threading.Lock()
@@ -49,7 +50,9 @@ _video_locks = {}
 _cookie_lock = threading.Lock()
 _cookie_validation_thread = None
 _cookie_last_validated = 0
-_cookie_last_refreshed = 0
+_cookie_last_uploaded = 0
+_cookie_valid = None
+_cookie_message = "Pas encore vérifié"
 _cookie_consecutive_failures = 0
 _shutdown_event = threading.Event()
 
@@ -89,205 +92,93 @@ def _log_cookie(msg):
     print(f"[ZoneMusic][Cookies] {msg}", flush=True)
 
 
-def _run_yt_dlp_cookies_from_browser(browser, profile, output_path):
-    """Extrait les cookies depuis un navigateur et les écrit dans output_path (format Netscape)."""
-    cmd = ["yt-dlp", "--cookies-from-browser", browser]
-    if profile:
-        cmd.append(f":::{profile}")
-    cmd.extend(["--skip-download", "--cookies", output_path, "-o", "/dev/null", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
+class SafeYtdlpLogger:
+    def debug(self, _message):
+        pass
 
-    _log_cookie(f"Extraction cookies depuis {browser}" + (f" (profil: {profile})" if profile else ""))
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-    if result.returncode != 0:
-        stderr = result.stderr.strip()
-        # Erreurs communes non-bloquantes
-        if "No such profile" in stderr or "Could not find" in stderr:
-            raise RuntimeError(f"Profil navigateur introuvable: {profile}")
-        if "Permission denied" in stderr or "locked" in stderr.lower():
-            raise RuntimeError("Base de données cookies verrouillée (fermez le navigateur)")
-        raise RuntimeError(f"Échec extraction cookies: {stderr[-500:]}")
+    def warning(self, _message):
+        pass
 
-    # Vérifier que le fichier a été créé et contient des cookies
-    if not os.path.isfile(output_path) or os.path.getsize(output_path) < 50:
-        raise RuntimeError("Fichier cookies généré vide ou invalide")
+    def error(self, _message):
+        pass
 
-    _log_cookie(f"Cookies extraits avec succès ({os.path.getsize(output_path)} octets)")
-    return True
-
-
-def _validate_cookies(cookie_file):
-    """Teste si les cookies sont valides en faisant une requête légère à YouTube."""
-    if not os.path.isfile(cookie_file):
-        return False, "Fichier cookies absent"
-
-    # Utiliser yt-dlp pour tester les cookies (plus fiable qu'une requête HTTP brute)
-    cmd = ["yt-dlp", "--cookies", cookie_file, "--skip-download", "--print", "id", COOKIE_VALIDATION_URL]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-
-    if result.returncode == 0:
-        return True, "OK"
-
-    stderr = result.stderr.strip().lower()
-    if any(kw in stderr for kw in ["sign in", "login", "authentication", "cookies", "403", "forbidden", "expired", "invalid"]):
-        return False, f"Cookies invalides/expirés: {stderr[-200:]}"
-
-    # Autre erreur (réseau, etc.) - on ne considère pas comme expiration
-    return False, f"Erreur validation: {stderr[-200:]}"
-
-
-def _refresh_cookies_from_browser():
-    """Renouvelle les cookies depuis le navigateur configuré."""
-    global _cookie_last_refreshed, _cookie_consecutive_failures
-
-    if not COOKIE_BROWSER:
-        _log_cookie("COOKIE_BROWSER non configuré, renouvellement impossible")
-        return False
-
-    with _cookie_lock:
-        tmp_file = COOKIE_FILE + ".tmp"
-        try:
-            _run_yt_dlp_cookies_from_browser(COOKIE_BROWSER, COOKIE_BROWSER_PROFILE, tmp_file)
-            # Validation rapide avant de remplacer
-            valid, msg = _validate_cookies(tmp_file)
-            if not valid:
-                raise RuntimeError(f"Cookies fraîchement extraits invalides: {msg}")
-            os.replace(tmp_file, COOKIE_FILE)
-            _cookie_last_refreshed = time.time()
-            _cookie_consecutive_failures = 0
-            _log_cookie("Cookies renouvelés avec succès")
-            return True
-        except Exception as e:
-            _cookie_consecutive_failures += 1
-            _log_cookie(f"Échec renouvellement cookies (tentative {_cookie_consecutive_failures}): {e}")
-            if os.path.isfile(tmp_file):
-                try:
-                    os.remove(tmp_file)
-                except OSError:
-                    pass
-            return False
-
-
-def _cookie_validation_loop():
-    """Boucle de validation/renouvellement périodique des cookies."""
-    global _cookie_last_validated
-
-    _log_cookie(f"Thread de validation cookies démarré (intervalle: {COOKIE_VALIDATION_INTERVAL}s)")
-
-    while not _shutdown_event.is_set():
-        try:
-            # Attendre l'intervalle ou shutdown
-            if _shutdown_event.wait(COOKIE_VALIDATION_INTERVAL):
-                break
-
-            if not COOKIE_AUTO_REFRESH:
-                continue
-
-            _cookie_last_validated = time.time()
-
-            # Valider les cookies actuels
-            valid, msg = _validate_cookies(COOKIE_FILE)
-
-            if valid:
-                _log_cookie("Validation cookies: OK")
-                _cookie_consecutive_failures = 0
-            else:
-                _log_cookie(f"Validation cookies échouée: {msg}")
-                _cookie_consecutive_failures += 1
-
-                # Si on a un navigateur configuré, tenter le renouvellement
-                if COOKIE_BROWSER:
-                    _log_cookie("Tentative de renouvellement automatique...")
-                    if _refresh_cookies_from_browser():
-                        _log_cookie("Renouvellement automatique réussi")
-                    else:
-                        _log_cookie("Renouvellement automatique échoué")
-                else:
-                    _log_cookie("Aucun navigateur configuré pour le renouvellement auto (COOKIE_BROWSER)")
-
-        except Exception as e:
-            _log_cookie(f"Erreur dans la boucle de validation: {e}")
-            time.sleep(60)  # Éviter boucle serrée en cas d'erreur persistante
-
-    _log_cookie("Thread de validation cookies arrêté")
-
-
-def start_cookie_validation_thread():
-    """Démarre le thread de validation cookies en arrière-plan."""
-    global _cookie_validation_thread
-
-    if not COOKIE_AUTO_REFRESH:
-        _log_cookie("Renouvellement auto cookies désactivé (COOKIE_AUTO_REFRESH=0)")
-        return
-
-    if not COOKIE_BROWSER:
-        _log_cookie("ATTENTION: COOKIE_BROWSER non défini - renouvellement auto impossible")
-        _log_cookie("  Définissez COOKIE_BROWSER=chrome|firefox|edge|brave|opera|chromium")
-        _log_cookie("  Optionnel: COOKIE_BROWSER_PROFILE=NomDuProfil")
-        return
-
-    if _cookie_validation_thread and _cookie_validation_thread.is_alive():
-        return
-
-    _cookie_validation_thread = threading.Thread(target=_cookie_validation_loop, daemon=True, name="CookieValidator")
-    _cookie_validation_thread.start()
-
-    # Validation initiale au démarrage
-    threading.Thread(target=_initial_cookie_check, daemon=True).start()
-
-
-def _initial_cookie_check():
-    """Validation et renouvellement initial au démarrage."""
-    time.sleep(2)  # Laisser le serveur démarrer
-    valid, msg = _validate_cookies(COOKIE_FILE)
-    if not valid:
-        _log_cookie(f"Cookies initiaux invalides: {msg}")
-        if COOKIE_BROWSER:
-            _log_cookie("Renouvellement initial...")
-            _refresh_cookies_from_browser()
-    else:
-        _log_cookie("Cookies initiaux valides")
-
-
-def ensure_valid_cookies():
-    """S'assure que les cookies sont valides, renouvelle si nécessaire (appelé avant requêtes critiques)."""
-    global _cookie_last_validated
-
-    if not COOKIE_AUTO_REFRESH or not COOKIE_BROWSER:
-        return True
-
-    with _cookie_lock:
-        valid, msg = _validate_cookies(COOKIE_FILE)
-        if valid:
-            _cookie_last_validated = time.time()
-            return True
-
-        _log_cookie(f"Cookies invalides avant requête: {msg} - renouvellement...")
-        return _refresh_cookies_from_browser()
-
-
-# ============================================================
-# YT-DLP ET TRAITEMENT AUDIO
-# ============================================================
 
 def ytdlp_options():
     options = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "socket_timeout": 25,
-        "retries": 3,
-        "fragment_retries": 3,
-        "concurrent_fragment_downloads": 4,
+        "quiet": True, "no_warnings": True, "noplaylist": True,
+        "socket_timeout": 25, "retries": 3, "fragment_retries": 3,
+        "concurrent_fragment_downloads": 4, "logger": SafeYtdlpLogger(),
+    }
+    if os.environ.get("YTDLP_USE_DENO", "1") == "1" and shutil.which("deno"):
+        options["js_runtimes"] = {"deno": {}}
+    return options
+
+
+@contextlib.contextmanager
+def downloader(extra_options=None):
+    # yt-dlp réécrit son cookiefile à la fermeture : jamais le fichier source.
+    with cookie_snapshot(COOKIE_FILE) as snapshot:
+        options = ytdlp_options()
+        if snapshot:
+            options["cookiefile"] = snapshot
+        options.update(extra_options or {})
+        with downloader(options) as ydl:
+            yield ydl
+
+
+def _validate_cookies(cookie_file):
+    if not os.path.isfile(cookie_file):
+        return False, "Fichier cookies absent : importer un export Netscape YouTube."
+    try:
+        with cookie_snapshot(cookie_file) as snapshot:
+            options = ytdlp_options()
+            options.update({"cookiefile": snapshot, "skip_download": True,
+                            "socket_timeout": 10, "retries": 0})
+            with downloader(options) as ydl:
+                info = ydl.extract_info(COOKIE_VALIDATION_URL, download=False)
+        return (True, "Extraction YouTube réussie avec cet export") if info else (False, "Aucun résultat de validation")
+    except Exception as error:
+        return False, safe_error(error)
+
+
+def validate_cookies_now():
+    global _cookie_last_validated, _cookie_valid, _cookie_message, _cookie_consecutive_failures
+    with _cookie_lock:
+        _cookie_valid, _cookie_message = _validate_cookies(COOKIE_FILE)
+        _cookie_last_validated = time.time()
+        _cookie_consecutive_failures = 0 if _cookie_valid else _cookie_consecutive_failures + 1
+        _log_cookie(_cookie_message)
+        return cookie_status()
+
+
+def cookie_status():
+    # Aucun contenu, taille de fichier, nom de profil ou sortie brute de yt-dlp.
+    return {
+        "cookie_file_exists": os.path.isfile(COOKIE_FILE),
+        "valid": _cookie_valid,
+        "message": _cookie_message,
+        "last_validated": _cookie_last_validated,
+        "last_uploaded": _cookie_last_uploaded,
+        "consecutive_failures": _cookie_consecutive_failures,
+        "validation_interval": COOKIE_VALIDATION_INTERVAL,
+        "next_validation": _cookie_last_validated + COOKIE_VALIDATION_INTERVAL if _cookie_last_validated else None,
+        "auto_refresh_enabled": False,
     }
 
-    # Utiliser le fichier de cookies géré automatiquement
-    if os.path.isfile(COOKIE_FILE):
-        options["cookiefile"] = COOKIE_FILE
 
-    if os.environ.get("YTDLP_USE_DENO", "1") == "1":
-        options["js_runtimes"] = {"deno": {}}
+def _cookie_validation_loop():
+    while not _shutdown_event.is_set():
+        validate_cookies_now()
+        if _shutdown_event.wait(COOKIE_VALIDATION_INTERVAL):
+            break
 
-    return options
+
+def start_cookie_validation_thread():
+    global _cookie_validation_thread
+    if _cookie_validation_thread and _cookie_validation_thread.is_alive():
+        return
+    _cookie_validation_thread = threading.Thread(target=_cookie_validation_loop, daemon=True, name="CookieValidator")
+    _cookie_validation_thread.start()
 
 
 def spotify_to_query(url):
@@ -301,10 +192,7 @@ def spotify_to_query(url):
 
 
 def extract_info(target):
-    # S'assurer que les cookies sont valides avant extraction
-    ensure_valid_cookies()
-
-    with yt_dlp.YoutubeDL(ytdlp_options()) as ydl:
+    with downloader() as ydl:
         info = ydl.extract_info(target, download=False)
 
     if not info:
@@ -337,6 +225,10 @@ def extract_info(target):
     return {
         "id": video_id,
         "title": str(info.get("title") or "Titre inconnu")[:160],
+        "short_title": str(info.get("track") or info.get("title") or "Titre inconnu")[:160],
+        "primary_artist": str(info.get("artist") or info.get("creator") or info.get("uploader") or "")[:160],
+        "artists": [str(artist)[:160] for artist in (info.get("artists") or []) if artist],
+        "featured_artists": [],
         "duration": duration,
         "thumbnail": str(thumbnail)[:1000],
         "webpage_url": info.get("webpage_url") or target,
@@ -398,21 +290,17 @@ def download_audio(info):
     if os.path.isfile(indoor) and os.path.isfile(outdoor):
         return indoor, outdoor
 
-    # S'assurer que les cookies sont valides avant téléchargement
-    ensure_valid_cookies()
-
-    options = ytdlp_options()
-    options.update({
+    options = {
         "format": "bestaudio/best",
-        "outtmpl": os.path.join(CACHE_DIR, video_id + ".%(ext)s"),
+        "outtmpl": os.path.join(CACHE_DIR, video_id + ".source.%(ext)s"),
         "buffersize": 1024 * 1024,
         "overwrites": True,
-    })
+    }
 
     source = None
     try:
         print("[ZoneMusic] Telechargement :", info["title"], flush=True)
-        with yt_dlp.YoutubeDL(options) as ydl:
+        with downloader(options) as ydl:
             downloaded = ydl.extract_info(info["webpage_url"], download=True)
             source = ydl.prepare_filename(downloaded)
 
@@ -424,28 +312,6 @@ def download_audio(info):
 
         os.replace(indoor_tmp, indoor)
         os.replace(outdoor_tmp, outdoor)
-    except Exception as e:
-        # Si erreur liée aux cookies, tenter un renouvellement et retry une fois
-        err_str = str(e).lower()
-        if any(kw in err_str for kw in ["sign in", "login", "authentication", "cookies", "403", "forbidden", "expired"]):
-            _log_cookie(f"Erreur probable de cookies lors du téléchargement: {e}")
-            if COOKIE_BROWSER and _refresh_cookies_from_browser():
-                _log_cookie("Retry après renouvellement cookies...")
-                # Retry une seule fois
-                try:
-                    with yt_dlp.YoutubeDL(ytdlp_options()) as ydl:
-                        downloaded = ydl.extract_info(info["webpage_url"], download=True)
-                        source = ydl.prepare_filename(downloaded)
-                    if source and os.path.isfile(source):
-                        master_audio(source, indoor_tmp, outdoor_tmp)
-                        os.replace(indoor_tmp, indoor)
-                        os.replace(outdoor_tmp, outdoor)
-                        print("[ZoneMusic] Retry réussi après renouvellement cookies", flush=True)
-                        clean_cache()
-                        return indoor, outdoor
-                except Exception as e2:
-                    _log_cookie(f"Retry échoué: {e2}")
-        raise
     finally:
         for path in (source, indoor_tmp, outdoor_tmp):
             if path and os.path.isfile(path):
@@ -513,6 +379,10 @@ def resolve(query):
             "url": f"{PUBLIC_URL}/audio/{info['id']}.mp3",
             "outdoor_url": f"{PUBLIC_URL}/audio/{info['id']}_outside.mp3",
             "title": info.get("title", query),
+            "short_title": info.get("short_title") or info.get("title", query),
+            "primary_artist": info.get("primary_artist", ""),
+            "artists": info.get("artists", []),
+            "featured_artists": info.get("featured_artists", []),
             "duration": info.get("duration") or 0,
             "video_id": info.get("id", ""),
             "thumbnail": info.get("thumbnail") or (
@@ -552,51 +422,95 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/health":
             return self.send_json(200, {"ok": True, "service": "zonemusic-resolver"})
 
-        if parsed.path == "/cookies/status":
-            # Endpoint de diagnostic cookies
-            valid, msg = _validate_cookies(COOKIE_FILE) if os.path.isfile(COOKIE_FILE) else (False, "Fichier absent")
-            return self.send_json(200, {
-                "cookie_file": COOKIE_FILE,
-                "cookie_file_exists": os.path.isfile(COOKIE_FILE),
-                "cookie_file_size": os.path.getsize(COOKIE_FILE) if os.path.isfile(COOKIE_FILE) else 0,
-                "valid": valid,
-                "message": msg,
-                "last_validated": _cookie_last_validated,
-                "last_refreshed": _cookie_last_refreshed,
-                "consecutive_failures": _cookie_consecutive_failures,
-                "auto_refresh_enabled": COOKIE_AUTO_REFRESH,
-                "browser_configured": COOKIE_BROWSER or None,
-                "browser_profile": COOKIE_BROWSER_PROFILE or None,
-                "validation_interval": COOKIE_VALIDATION_INTERVAL,
-            })
+        if parsed.path in ("/cookies/status", "/admin/cookies/status"):
+            if not self.authorized():
+                return self.send_json(403, {"error": "Accès refusé."})
+            return self.send_json(200, cookie_status())
 
-        if parsed.path == "/cookies/refresh":
-            # Endpoint pour forcer le renouvellement manuel
-            if not COOKIE_BROWSER:
-                return self.send_json(400, {"error": "COOKIE_BROWSER non configuré"})
-            success = _refresh_cookies_from_browser()
-            return self.send_json(200 if success else 500, {
-                "success": success,
-                "message": "Cookies renouvelés" if success else "Échec renouvellement"
-            })
+        if parsed.path in ("/cookies/refresh", "/admin/cookies/validate", "/admin/cookies"):
+            return self.send_json(405, {"error": "Utiliser POST authentifié ; les cookies doivent être réexportés manuellement."})
 
         if parsed.path == "/resolve":
-            supplied = self.headers.get("X-ZoneMusic-Key", "")
-            if not hmac.compare_digest(supplied, RESOLVER_KEY):
-                return self.send_json(403, {"error": "Acces refuse."})
-
+            if not self.authorized():
+                return self.send_json(403, {"error": "Accès refusé."})
             query = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
-            try:
-                return self.send_json(200, resolve(query))
-            except Exception as error:
-                print("[ZoneMusic] Erreur resolve :", repr(error), flush=True)
-                return self.send_json(500, {"error": "Echec de la recherche ou du traitement audio."})
+            return self.send_resolution(query)
 
         match = re.fullmatch(r"/audio/([\w-]+)\.mp3", parsed.path)
         if match:
             return self.serve_audio(match.group(1))
 
         return self.send_json(404, {"error": "Introuvable."})
+
+    def authorized(self):
+        supplied = self.headers.get("X-ZoneMusic-Key") or self.headers.get("X-Zone-Music-Key", "")
+        return hmac.compare_digest(supplied.encode("utf-8"), RESOLVER_KEY.encode("utf-8"))
+
+    def read_body(self, limit):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("Content-Length invalide") from None
+        if size <= 0 or size > limit or self.headers.get("Transfer-Encoding"):
+            raise ValueError("Corps absent, trop volumineux ou encodage non accepté")
+        self.connection.settimeout(30)
+        body = self.rfile.read(size)
+        if len(body) != size:
+            raise ValueError("Corps incomplet")
+        return body
+
+    def do_POST(self):
+        global _cookie_last_uploaded, _cookie_valid, _cookie_message, _cookie_last_validated, _cookie_consecutive_failures
+        path = urllib.parse.urlparse(self.path).path
+        if path not in ("/resolve", "/admin/cookies", "/admin/cookies/validate", "/cookies/refresh"):
+            return self.send_json(404, {"error": "Introuvable."})
+        if not self.authorized():
+            return self.send_json(403, {"error": "Accès refusé."})
+        if path == "/cookies/refresh":
+            return self.send_json(410, {"error": "Renouvellement navigateur supprimé : réexporter puis importer cookies.txt via POST /admin/cookies."})
+        if path == "/admin/cookies/validate":
+            return self.send_json(200, validate_cookies_now())
+        try:
+            if path == "/admin/cookies":
+                body = self.read_body(MAX_COOKIE_UPLOAD)
+                with _cookie_lock:
+                    replace_cookies(COOKIE_FILE, body)
+                    _cookie_last_uploaded = time.time()
+                    _cookie_valid = None
+                    _cookie_last_validated = 0
+                    _cookie_consecutive_failures = 0
+                    _cookie_message = "Export importé ; validation YouTube à lancer"
+                return self.send_json(200, {"success": True, **cookie_status()})
+            body = self.read_body(16384).decode("utf-8")
+            content_type = self.headers.get("Content-Type", "").split(";")[0].strip()
+            if content_type == "application/json":
+                payload = json.loads(body)
+            else:
+                # Anciennes versions : POST form, parfois JSON encapsulé dans une clé.
+                form = urllib.parse.parse_qs(body)
+                payload = {key: values[0] for key, values in form.items()}
+                if not payload and body.lstrip().startswith("{"):
+                    payload = json.loads(body)
+            if not isinstance(payload, dict):
+                raise ValueError("Objet JSON requis")
+            query = payload.get("query") or payload.get("q") or ""
+            if not isinstance(query, str):
+                raise ValueError("Recherche texte requise")
+        except CookieError as error:
+            return self.send_json(400, {"error": str(error)})
+        except (ValueError, UnicodeError, TimeoutError):
+            return self.send_json(400, {"error": "Requête invalide : utiliser JSON query/q ou un export Netscape brut pour les cookies."})
+        except OSError:
+            return self.send_json(500, {"error": "Écriture cookies impossible : vérifier le montage et les permissions."})
+        return self.send_resolution(query)
+
+    def send_resolution(self, query):
+        try:
+            return self.send_json(200, resolve(query))
+        except Exception as error:
+            message = safe_error(error)
+            print("[ZoneMusic] Erreur resolve :", message, flush=True)
+            return self.send_json(400 if isinstance(error, ValueError) else 502, {"error": message})
 
     def serve_audio(self, file_id):
         path = os.path.join(CACHE_DIR, file_id + ".mp3")
@@ -675,12 +589,9 @@ if __name__ == "__main__":
     print(f"[ZoneMusic] Resolver sur le port {PORT}", flush=True)
     print(f"[ZoneMusic] Cache : {CACHE_DIR}", flush=True)
     print(f"[ZoneMusic] Cookies : {COOKIE_FILE} ({'actifs' if os.path.isfile(COOKIE_FILE) else 'absents'})", flush=True)
-    print(f"[ZoneMusic] Auto-refresh cookies : {'activé' if COOKIE_AUTO_REFRESH else 'désactivé'}", flush=True)
-    if COOKIE_BROWSER:
-        print(f"[ZoneMusic] Navigateur source : {COOKIE_BROWSER}" + (f" (profil: {COOKIE_BROWSER_PROFILE})" if COOKIE_BROWSER_PROFILE else ""), flush=True)
-        print(f"[ZoneMusic] Intervalle validation : {COOKIE_VALIDATION_INTERVAL}s", flush=True)
-    else:
-        print("[ZoneMusic] ATTENTION: COOKIE_BROWSER non défini - pas de renouvellement auto", flush=True)
+    print("[ZoneMusic] Cookies : export manuel, aucune récupération de profil navigateur", flush=True)
+    if os.environ.get("YTDLP_USE_DENO", "1") == "1" and not shutil.which("deno"):
+        print("[ZoneMusic] Deno absent : installer Deno pour les challenges YouTube", flush=True)
 
     # Démarrer le thread de validation cookies
     start_cookie_validation_thread()
