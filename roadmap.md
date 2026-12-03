@@ -1,8 +1,7 @@
 # Correctifs du résolveur
 
-- [ ] Corriger le chargement, la validation et le remplacement des cookies exportés.
-- [ ] Diagnostiquer le refus anti-bot YouTube signalé et expliquer le renouvellement de session.
-- [ ] Rétablir la compatibilité HTTP avec les deux versions de l’addon.
-- [ ] Aligner Docker et la documentation ; vérifier les régressions et l’audio.
-- [ ] Rétablir la vérification du dépôt sans exposer les secrets dans l’aperçu.
-- [ ] Tester sur le VPS avec les cookies actuels (attente : erreur exacte et accès au serveur).
+- [x] Chargement, validation et remplacement des cookies exportés.
+- [x] Diagnostic du refus anti-bot YouTube.
+- [x] Compatibilité HTTP avec les deux versions de l’addon.
+- [x] Docker sans navigateur, tests automatisés.
+- [ ] Tester sur le VPS avec un nouvel export de cookies (attente : essai de l’utilisateur).

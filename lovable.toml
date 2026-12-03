@@ -1,0 +1,3 @@
+[run]
+dev = "sh -c 'mkdir -p /tmp/zm-preview && cp README.md /tmp/zm-preview/index.txt && exec python3 -m http.server 8080 --bind 0.0.0.0 --directory /tmp/zm-preview' sh"
+"build:dev" = "sh -c 'python3 -m py_compile zonemusic-resolver/resolver.py zonemusic-resolver/cookie_support.py && python3 -m unittest discover -s zonemusic-resolver/tests' sh"

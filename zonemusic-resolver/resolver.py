@@ -122,7 +122,7 @@ def downloader(extra_options=None):
         if snapshot:
             options["cookiefile"] = snapshot
         options.update(extra_options or {})
-        with downloader(options) as ydl:
+        with yt_dlp.YoutubeDL(options) as ydl:
             yield ydl
 
 
@@ -134,7 +134,7 @@ def _validate_cookies(cookie_file):
             options = ytdlp_options()
             options.update({"cookiefile": snapshot, "skip_download": True,
                             "socket_timeout": 10, "retries": 0})
-            with downloader(options) as ydl:
+            with yt_dlp.YoutubeDL(options) as ydl:
                 info = ydl.extract_info(COOKIE_VALIDATION_URL, download=False)
         return (True, "Extraction YouTube réussie avec cet export") if info else (False, "Aucun résultat de validation")
     except Exception as error:

@@ -15,7 +15,6 @@ services:
     volumes:
       - zonemusic-cache:/var/cache/zonemusic
       - ./zonemusic-resolver/cookies:/etc/zonemusic
-      - /home/ubuntu/.config/chromium:/home/ubuntu/.config/chromium:ro
 
 volumes:
   zonemusic-cache:
