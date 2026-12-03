@@ -5,6 +5,14 @@ sys.path.insert(0, HERE)
 TMP = tempfile.mkdtemp()
 os.environ.update(RESOLVER_KEY="k-test", PUBLIC_URL="http://x", CACHE_DIR=TMP, COOKIE_FILE=os.path.join(TMP, "c", "cookies.txt"))
 import cookie_support as cs
+try:
+    import yt_dlp  # noqa: F401
+except ImportError:  # downloads are mocked; allow tests without the package
+    import types
+    _stub = types.ModuleType("yt_dlp")
+    _stub.YoutubeDL = object
+    _stub.utils = types.SimpleNamespace(DownloadError=Exception)
+    sys.modules["yt_dlp"] = _stub
 import resolver as r
 
 FUT = str(int(time.time()) + 86400)
